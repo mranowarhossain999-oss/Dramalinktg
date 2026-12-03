@@ -1,3 +1,5 @@
+// File: src/components/movie-detail/MovieDetailPage.tsx
+
 import { DescriptionBox } from "./DescriptionBox";
 import { CommentsSection } from "./CommentsSection";
 import { fetchPlayerSandbox } from "@/lib/notices";
@@ -8,6 +10,7 @@ import { Star, Play, Download, ArrowLeft, Smartphone, Minimize, Volume2, Clock, 
 import { Header } from "@/components/Header";
 import { MovieCard } from "@/components/MovieCard";
 import { fetchMovie, fetchMovies, incrementMovieView, subscribeToMovie } from "@/lib/movies";
+import { fetchMovieBoxDetail, fetchMovieBoxStreamsAndSubs } from "@/lib/movieboxApi";
 import { addToContinueWatching, CONTINUE_WATCHING_DELAY_MS } from "@/lib/continueWatching";
 import type { Movie } from "@/lib/movies";
 import { db } from "@/lib/firebase";
@@ -15,26 +18,22 @@ import { getCommentsServices, isCommentsConfigured } from "@/lib/commentsFirebas
 import { getDirectLinkUrls, runGatedClick, DEFAULT_DIRECT_LINK_PLAYER, DEFAULT_DIRECT_LINK_DOWNLOAD } from "@/lib/adGate";
 import { 
   collection, 
-  getDocs, 
   doc, 
   setDoc, 
   getDoc,
-  query,
-  where,
-  orderBy,
   getCountFromServer,
   serverTimestamp
 } from "firebase/firestore";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 
-// This page is shared by the legacy /movie/$id route and the single
-// dynamic /$id route used by admin share links.
-
 export const movieLoader = async ({ params }: { params: { id: string } }) => {
   try {
-    const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200));
-    const movie = await Promise.race([fetchMovie(params.id), timeout]);
+    const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500));
+    const fetcher = params.id.startsWith("mb_")
+      ? fetchMovieBoxDetail(params.id)
+      : fetchMovie(params.id);
+    const movie = await Promise.race([fetcher, timeout]);
     return { movie };
   } catch {
     return { movie: null };
@@ -102,24 +101,13 @@ export const MovieDetailNotFoundComponent = () => (
   <div className="min-h-screen bg-[#0a0a0a] text-white p-10 text-center">Movie not found</div>
 );
 
-// Pull a playable URL out of whatever the admin pasted: a plain link, or a full
-// <iframe ...></iframe> embed code. Returns "" when nothing usable is found.
 function extractEmbedSrc(raw: unknown): string {
   const text = String(raw ?? "").trim();
   if (!text) return "";
+  if (text.startsWith("moviebox://")) return text;
   const m = /<iframe[^>]*\ssrc=["']([^"']+)["']/i.exec(text);
   const candidate = (m ? m[1] : text).trim();
   return /^(https?:)?\/\/\S+$/i.test(candidate) ? candidate : "";
-}
-
-function formatTime(s: number) {
-  if (!s || !isFinite(s)) return "0:00";
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = Math.floor(s % 60);
-  return h > 0
-    ? `${h}:${m.toString().padStart(2, "0")}:${sec.toString().padStart(2, "0")}`
-    : `${m}:${sec.toString().padStart(2, "0")}`;
 }
 
 function formatRuntime(minutes: number) {
@@ -129,15 +117,37 @@ function formatRuntime(minutes: number) {
   return m === 0 ? `${h}h` : `${h}h ${m}m`;
 }
 
+// MovieBox ডাউনলোড লিংক রিজলভ করে ওপেন করার হেল্পার
+async function openResolvedDownload(rawUrl: string) {
+  if (!rawUrl.startsWith("moviebox://")) {
+    window.open(rawUrl, "_blank", "noopener,noreferrer");
+    return;
+  }
+  const toastId = toast.loading("ডাউনলোড লিংক তৈরি হচ্ছে...");
+  try {
+    const urlObj = new URL(rawUrl.replace("moviebox://", "https://dummy/"));
+    const subjectId = urlObj.hostname;
+    const se = Number(urlObj.searchParams.get("se") || 0);
+    const ep = Number(urlObj.searchParams.get("ep") || 0);
+    const { streams } = await fetchMovieBoxStreamsAndSubs(subjectId, se, ep);
+    toast.dismiss(toastId);
+    const bestStream = streams.find((s) => s.format !== "DASH") || streams[0];
+    if (bestStream?.url) {
+      window.open(bestStream.url, "_blank", "noopener,noreferrer");
+    } else {
+      toast.error("কোনো ডাউনলোড লিংক পাওয়া যায়নি");
+    }
+  } catch {
+    toast.dismiss(toastId);
+    toast.error("ডাউনলোড লিংক আনতে সমস্যা হয়েছে");
+  }
+}
+
 export function MoviePage() {
-  // `strict: false` lets this component work with both the public /$id
-  // route and the legacy /movie/$id route.
   const { id } = useParams({ strict: false }) as { id: string };
   const router = useRouter();
-  // AUTH-TODO: Replace hardcoded 'guest' with actual Firebase Auth UID.
   const user = { id: "guest" }; 
-  const userId = user?.id;
-
+  const isMovieBoxPost = id.startsWith("mb_");
 
   const viewStateKey = `anivoflix_viewstate_${id}`;
   const readViewState = (): { episodeAction: "play" | "download" | null; serverChoice: "main" | null; selectedEpisode: number } => {
@@ -158,10 +168,6 @@ export function MoviePage() {
   const initialViewState = readViewState();
 
   const [playing, setPlaying] = useState(false);
-
-  // Floating download button: "Download Now" is shown for 2 seconds when the
-  // page opens, then the button shrinks back to just the icon. The label comes
-  // back for 2 seconds every 5 minutes.
   const [fabLabelOn, setFabLabelOn] = useState(true);
   useEffect(() => {
     let hideTimer: ReturnType<typeof setTimeout> | undefined;
@@ -177,11 +183,9 @@ export function MoviePage() {
       if (hideTimer) clearTimeout(hideTimer);
     };
   }, []);
-  // The visitor's own Play/Download choice. When it is null the page picks one
-  // itself (Play when there is something to play, otherwise Download).
+
   const [actionOverride, setActionOverride] = useState<"play" | "download" | null>(initialViewState.episodeAction);
   const setEpisodeAction = setActionOverride;
-  // When true, the episode buttons are hidden and the comment section is shown.
   const [showComments, setShowComments] = useState(false);
   useEffect(() => { setShowComments(false); }, [actionOverride]);
   const [serverChoice, setServerChoice] = useState<"main" | null>(initialViewState.serverChoice);
@@ -199,10 +203,6 @@ export function MoviePage() {
   }, []);
   const [selectedEpisode, setSelectedEpisode] = useState(initialViewState.selectedEpisode);
 
-  // Keep the current episode/server view saved so that returning via the
-  // browser's Back button after a Direct Link ad redirect (a full page
-  // navigation) lands back on the same download/player view instead of
-  // resetting to the top of the page.
   useEffect(() => {
     if (typeof window === "undefined") return;
     try {
@@ -210,36 +210,26 @@ export function MoviePage() {
         viewStateKey,
         JSON.stringify({ episodeAction: actionOverride, serverChoice, selectedEpisode })
       );
-    } catch {
-      // Ignore storage failures (e.g. private browsing quota) — this is a
-      // convenience restore, not required for the ad gate itself to work.
-    }
+    } catch {}
   }, [actionOverride, serverChoice, selectedEpisode, viewStateKey]);
 
   const playerRef = useRef<HTMLDivElement>(null);
-
-  // The route loader already fetched this movie on the server (for SEO
-  // meta tags) — reuse that as the query's initial data instead of
-  // fetching it again from Firestore on the client. Removes a full
-  // fetch + the loading skeleton flash on every movie page open.
   const loaderData = useLoaderData({ strict: false }) as { movie?: any } | undefined;
   const queryClient = useQueryClient();
+
   const { data: movie, isLoading } = useQuery({
     queryKey: ["movie", id],
-    queryFn: () => fetchMovie(id),
+    queryFn: () => (isMovieBoxPost ? fetchMovieBoxDetail(id) : fetchMovie(id)),
     initialData: loaderData?.movie ?? undefined,
-    staleTime: 0,
+    staleTime: isMovieBoxPost ? 300_000 : 0,
   });
 
-  // Keep episodes/seasons in sync in real time. Admin deletions therefore
-  // disappear from the public page immediately instead of waiting for the
-  // old five-minute cache to expire.
   useEffect(() => {
-    if (!id) return;
+    if (!id || isMovieBoxPost) return;
     return subscribeToMovie(id, (liveMovie) => {
       queryClient.setQueryData(["movie", id], liveMovie);
     });
-  }, [id, queryClient]);
+  }, [id, isMovieBoxPost, queryClient]);
 
   const { data: progress } = useQuery({
     queryKey: ["progress", id, user?.id],
@@ -248,14 +238,13 @@ export function MoviePage() {
       const snap = await getDoc(doc(db, `users/${user.id}/watch_progress`, id));
       return snap.exists() ? snap.data() : null;
     },
-    enabled: !!user,
+    enabled: !!user && !isMovieBoxPost,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     staleTime: 300_000,
     gcTime: 600_000,
   });
 
-  // Number of top-level comments, shown on the Comments tab.
   const { data: commentCount } = useQuery({
     queryKey: ["comment-count", id],
     enabled: Boolean(id) && isCommentsConfigured,
@@ -268,7 +257,6 @@ export function MoviePage() {
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
-
 
   const relatedType = movie?.type || "Movie";
 
@@ -287,22 +275,17 @@ export function MoviePage() {
     gcTime: 1_200_000,
     refetchOnWindowFocus: false,
   });
-  // Hide empty seasons from visitors. A season is visible only when it has at least
-  // one episode with a playable or downloadable link.
+
   const seasons = (((movie as any)?.seasons || []) as any[])
     .filter((season: any) => Array.isArray(season.episodes) && season.episodes.some((episode: any) =>
       Boolean(episode.url || episode.video_url || episode.download_url || episode.download)
     ))
     .slice()
     .sort((a: any, b: any) => (Number(a.season_number) || 0) - (Number(b.season_number) || 0));
-  // Series-like types always use seasons/episodes. A plain "Movie" post also
-  // gets the Season/Episode buttons as soon as the admin has added at least one
-  // season with a link; a Movie without seasons keeps the normal single player.
+
   const isEpisodeContent =
     ["Series", "Mini Drama", "Web Series", "Anime", "Serial", "TV Show", "18+"].includes(movie?.type) ||
     seasons.length > 0;
-  // On a Movie post the "episode" buttons are quality options (480p, 720p, 1080p...),
-  // so the wording says "Quality" instead of "Episode".
   const isMovieQuality = movie?.type === "Movie";
   const [selectedSeasonId, setSelectedSeasonId] = useState<string | null>(null);
   const [epPage, setEpPage] = useState(0);
@@ -324,32 +307,19 @@ export function MoviePage() {
     .slice()
     .sort((a: any, b: any) => episodeStartNumber(a.episode_number, 0) - episodeStartNumber(b.episode_number, 0));
 
-  // Whether there's actually something to play. If an admin hasn't added an
-  // episode/server/video link for this post yet, we shouldn't show a Play
-  // button that leads nowhere — only Download (if that link exists).
   const hasEpisodeVideo = isEpisodeContent && episodeList.some((ep: any) => !!extractEmbedSrc(ep.url));
   const hasEpisodeDownloadLink = isEpisodeContent && episodeList.some((ep: any) => !!ep.download_url);
   const hasDirectVideo = !isEpisodeContent && (
     Boolean(extractEmbedSrc((movie as any)?.video_url)) ||
     (Array.isArray((movie as any)?.movie_servers) && (movie as any).movie_servers.some((s: any) => !!extractEmbedSrc(s.url)))
   );
-  // The Play button should appear whenever there's a direct/episode link.
   const canPlay = hasDirectVideo || hasEpisodeVideo;
-  // Same idea for Download: only show the button when a download link
-  // actually exists, per episode/movie.
   const canDownload = Boolean((movie as any)?.download_url) || (isEpisodeContent && hasEpisodeDownloadLink);
 
-  // Which list the episode buttons show: Play (default) or Download. With no
-  // playable link the page opens straight in Download mode.
   const defaultAction: "play" | "download" | null = canPlay ? "play" : canDownload ? "download" : null;
   const overrideValid = actionOverride === "play" ? canPlay : actionOverride === "download" ? canDownload : false;
   const episodeAction: "play" | "download" | null = overrideValid ? actionOverride : defaultAction;
 
-  // The floating download button:
-  //  "toggle" -> episode posts with both Play and Download links: switches the
-  //              list between Play and Download.
-  //  "direct" -> opens the download link (through the ad step) right away.
-  //  null     -> hidden (no download link, or the page is already in Download mode).
   const hasMovieDownload = Boolean((movie as any)?.download_url);
   const fabMode: "toggle" | "direct" | null =
     isEpisodeContent && hasEpisodeDownloadLink ? (canPlay ? "toggle" : null) : hasMovieDownload ? "direct" : null;
@@ -358,9 +328,6 @@ export function MoviePage() {
   const savedDur = progress?.duration_seconds ?? 0;
   const hasResume = savedPos > 5 && (savedDur === 0 || savedPos < savedDur - 15);
 
-  // Reset play state when switching movies. Player pages no longer use the
-  // Smart-Link / one-hour unlock flow; the two global popunders are handled by
-  // the root route instead.
   useEffect(() => {
     setPlaying(false);
     setEpisodeAction(null);
@@ -378,26 +345,18 @@ export function MoviePage() {
     setServerChoice(null);
   }, [selectedSeasonId]);
 
-  // Count a view once per visitor per post per day (guarded via
-  // sessionStorage so refreshes/re-renders in the same tab don't inflate
-  // the number). This only runs on the public movie page, never in the
-  // admin panel.
   useEffect(() => {
-    if (typeof window === "undefined" || !id) return;
+    if (typeof window === "undefined" || !id || isMovieBoxPost) return;
     try {
       const storageKey = `viewed:${id}:${new Date().toDateString()}`;
       if (sessionStorage.getItem(storageKey)) return;
       sessionStorage.setItem(storageKey, "1");
       incrementMovieView(id);
     } catch {
-      // sessionStorage unavailable (e.g. private mode edge cases) — still
-      // count the view, just without the same-session dedupe.
       incrementMovieView(id);
     }
-  }, [id]);
+  }, [id, isMovieBoxPost]);
 
-  // Continue Watching: if the visitor stays on this post for 2 minutes,
-  // save it to their list. Leaving earlier cancels the timer.
   useEffect(() => {
     if (typeof window === "undefined" || !movie?.id) return;
     const timer = window.setTimeout(() => {
@@ -412,8 +371,6 @@ export function MoviePage() {
     setEpisodeAction("play");
   };
 
-  // Switch the episode list between Play and Download. No scrolling, so the
-  // visitor stays where the episode buttons are.
   const switchMode = (action: "play" | "download") => {
     setPlaying(false);
     setActionOverride(action);
@@ -422,16 +379,10 @@ export function MoviePage() {
     setEpPage(0);
   };
 
-  // Which server option(s) actually have a usable link for the action the
-  // visitor picked. Used to hide "Main Server" when that path has no link at
-  // all, instead of showing a button that does nothing.
   const canUseMainServer = isEpisodeContent
     ? (episodeAction === "download" ? hasEpisodeDownloadLink : hasEpisodeVideo)
     : (episodeAction === "download" ? Boolean((movie as any)?.download_url) : hasDirectVideo);
 
-  // The episode numbers shown for the current Play/Download selection: only
-  // episodes that actually have a link for it, so a missing Player/Download
-  // link on one episode hides just that episode's button.
   const displayEpisodeList = episodeAction === "download"
     ? episodeList.filter((ep: any) => !!ep.download_url)
     : episodeList.filter((ep: any) => !!extractEmbedSrc(ep.url));
@@ -442,30 +393,11 @@ export function MoviePage() {
   const epPageStart = safeEpPage * EP_PAGE_SIZE;
   const pageEpisodes = displayEpisodeList.slice(epPageStart, epPageStart + EP_PAGE_SIZE);
 
-  // Auto-pick the main server as soon as a Play/Download action is chosen.
   useEffect(() => {
     if (!episodeAction || serverChoice) return;
     if (canUseMainServer) setServerChoice("main");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [episodeAction, serverChoice, canUseMainServer]);
 
-  const handleServerChoice = (server: "main") => {
-    if (!episodeAction) return;
-    setServerChoice(server);
-    setSelectedEpisode(0);
-    if (server === "main" && !isEpisodeContent) {
-      if (episodeAction === "play") {
-        runGatedClick(`player-${id}`, directLinks.player, () => startPlaying(0));
-      } else if ((movie as any)?.download_url) {
-        const downloadUrl = (movie as any).download_url;
-        runGatedClick(`download-${id}`, directLinks.download, () =>
-          window.open(downloadUrl, "_blank", "noopener,noreferrer")
-        );
-      }
-    }
-  };
-
-  // Starts one episode for real (this is where the Direct Link ad gate sits).
   const playEpisodeAt = (originalIndex: number) => {
     const ep = episodeList[originalIndex];
     if (!ep || !extractEmbedSrc(ep.url)) return;
@@ -484,24 +416,19 @@ export function MoviePage() {
     const targetIndex = originalIndex >= 0 ? originalIndex : episodeIndex;
 
     if (episodeAction === "play") {
-      // Tapping the episode that is already playing changes nothing.
       if (playing && targetIndex === selectedEpisode) return;
-      // Every episode opens with the same thumbnail + big Play button. The
-      // video only starts when that Play button is tapped.
       setSelectedEpisode(targetIndex);
       setPlaying(false);
     } else {
       setSelectedEpisode(targetIndex);
       runGatedClick(`download-${id}-${buttonKeySuffix}`, directLinks.download, () =>
-        window.open(url, "_blank", "noopener,noreferrer")
+        openResolvedDownload(url)
       );
     }
   };
 
-  // Big Play button on the thumbnail.
   const handleBigPlay = () => {
     if (isEpisodeContent && episodeList.length > 0) {
-      // Play the selected episode; if it has no play link, the first one that does.
       let idx = selectedEpisode;
       if (!extractEmbedSrc(episodeList[idx]?.url)) {
         idx = episodeList.findIndex((ep: any) => !!extractEmbedSrc(ep.url));
@@ -512,7 +439,6 @@ export function MoviePage() {
     runGatedClick(`player-${id}`, directLinks.player, () => startPlaying(0));
   };
 
-  // Floating download button.
   const handleFabClick = () => {
     if (fabMode === "toggle") {
       switchMode(episodeAction === "download" ? "play" : "download");
@@ -521,7 +447,7 @@ export function MoviePage() {
     if (fabMode === "direct") {
       const downloadUrl = (movie as any).download_url;
       runGatedClick(`download-${id}`, directLinks.download, () =>
-        window.open(downloadUrl, "_blank", "noopener,noreferrer")
+        openResolvedDownload(downloadUrl)
       );
     }
   };
@@ -561,7 +487,6 @@ export function MoviePage() {
   const seasonCount = seasons.length;
   const chipBase = "inline-flex items-center gap-1 rounded-full border border-red-500/30 bg-red-950/50 px-2.5 py-0.5 text-[11px] font-medium text-red-50/90";
 
-  // Play page = red theme, Download page = green theme (episode list + floating button).
   const isDl = episodeAction === "download";
   const episodesHeading = isMovieQuality
     ? (isDl ? "Download Quality" : "Quality")
@@ -589,7 +514,6 @@ export function MoviePage() {
     <div className="min-h-screen bg-[#0a0a0a] text-white pb-4">
       <Header />
 
-      {/* TOP: thumbnail with the big Play button, replaced by the player once playing */}
       <div ref={playerRef} className="w-full max-w-5xl mx-auto bg-black">
         {playing ? (
           <div className="w-full overflow-hidden bg-black">
@@ -633,7 +557,6 @@ export function MoviePage() {
       </div>
 
       <div className="max-w-5xl mx-auto px-4 sm:px-6">
-        {/* Tabs */}
         <div className="flex gap-6 border-b border-white/10">
           <button
             type="button"
@@ -663,7 +586,6 @@ export function MoviePage() {
           </div>
         ) : (
           <>
-            {/* Details card */}
             <section className="mt-3">
               <div className="flex gap-3">
                 <div className="w-[84px] sm:w-28 shrink-0 aspect-[2/3] rounded-xl overflow-hidden bg-white/5 ring-1 ring-red-500/30">
@@ -709,7 +631,6 @@ export function MoviePage() {
               <DescriptionBox inline text={movie.description ?? ""} />
             </section>
 
-            {/* Episodes / Download episodes (no box, full width) */}
             {isEpisodeContent && episodeAction && (
               <section className="mt-4">
                 <div className="flex items-center justify-between gap-3">
@@ -795,7 +716,6 @@ export function MoviePage() {
         )}
       </div>
 
-      {/* Related posts */}
       <div className="max-w-7xl mx-auto px-4 sm:px-6 pb-8">
         {related.length > 0 && (
           <YouMayLike
@@ -805,7 +725,6 @@ export function MoviePage() {
         )}
       </div>
 
-      {/* Floating download button */}
       {fabMode && !showComments && (() => {
         const showsPlayIcon = fabMode === "toggle" && episodeAction === "download";
         const expanded = fabLabelOn && !showsPlayIcon;
@@ -850,9 +769,6 @@ export function MoviePage() {
 }
 
 function YouMayLike({ movies, title = "Related Posts" }: { movies: Movie[]; title?: string }) {
-  // The Popunder does NOT run on post pages at all: not on page open, and
-  // not from this Related Posts section either.
-
   return (
     <section className="mt-8">
       <div className="flex items-center justify-between mb-4">
@@ -887,15 +803,13 @@ function Player({
 }) {
   const movie = movieData;
   const episodes = Array.isArray(episodeList) ? episodeList : [];
-  const [currentEpisode, setCurrentEpisode] = useState(initialEpisode);
+  const [currentEpisode] = useState(initialEpisode);
 
   const ref = useRef<HTMLVideoElement>(null);
   const lastSaved = useRef(0);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [isFs, setIsFs] = useState(false);
-  // Admin switch (Settings > Popup Block): load the embed in a sandboxed iframe
-  // so it can't open pop-ups or new tabs. Scripts, storage, forms and
-  // fullscreen stay allowed so normal players keep working.
+
   const { data: sandboxOn = false } = useQuery({
     queryKey: ["site", "player-sandbox"],
     queryFn: fetchPlayerSandbox,
@@ -903,15 +817,13 @@ function Player({
     refetchOnWindowFocus: false,
   });
 
-  // Keep the button label in sync, and release the landscape lock whenever
-  // fullscreen ends (including via the phone's back button).
   useEffect(() => {
     const onChange = () => {
       const d = document as any;
       const active = Boolean(d.fullscreenElement || d.webkitFullscreenElement);
       setIsFs(active);
       if (!active) {
-        try { (screen.orientation as any)?.unlock?.(); } catch { /* not supported */ }
+        try { (screen.orientation as any)?.unlock?.(); } catch {}
       }
     };
     document.addEventListener("fullscreenchange", onChange);
@@ -922,16 +834,13 @@ function Player({
     };
   }, []);
 
-  // Fullscreen the whole player box and ask the phone to turn sideways.
-  // The landscape lock works on Android Chrome; iPhone Safari ignores it
-  // (the player still goes fullscreen there).
   const toggleRotateFullscreen = async () => {
     const el = wrapRef.current as any;
     const d = document as any;
     if (!el) return;
     try {
       if (d.fullscreenElement || d.webkitFullscreenElement) {
-        try { (screen.orientation as any)?.unlock?.(); } catch { /* not supported */ }
+        try { (screen.orientation as any)?.unlock?.(); } catch {}
         if (d.exitFullscreen) await d.exitFullscreen();
         else if (d.webkitExitFullscreen) d.webkitExitFullscreen();
         return;
@@ -942,16 +851,15 @@ function Player({
         toast.error("এই ব্রাউজারে ফুলস্ক্রিন সাপোর্ট নেই");
         return;
       }
-      try { await (screen.orientation as any)?.lock?.("landscape"); } catch { /* not supported, stays as is */ }
+      try { await (screen.orientation as any)?.lock?.("landscape"); } catch {}
     } catch (e) {
       console.error("Fullscreen failed:", e);
     }
   };
-  const [currentServer, setCurrentServer] = useState(0);
 
+  const [currentServer, setCurrentServer] = useState(0);
   const servers = (movie as any)?.movie_servers || [];
-  
-  // Use episode URL if it's a series type and we have episodes
+
   const isSeries = episodes.length > 0 || Boolean(
     movie?.type && ["Series", "Mini Drama", "Web Series", "Anime", "Serial", "TV Show", "18+"].includes(movie.type)
   );
@@ -960,27 +868,49 @@ function Player({
     ? (episode?.url || "")
     : (servers[currentServer] as any)?.url || (movie as any)?.video_url || "";
 
-  // Admins sometimes paste the whole <iframe ...></iframe> embed code
-  // (copied straight from the video host) into the URL field instead of
-  // just the link. If that happens, pull the real URL out of src="..."
-  // so it still plays instead of silently breaking.
-  // Anything that is not a real link (empty, plain text, broken code) counts
-  // as "no video" and shows "Video Not Found".
-  const src = extractEmbedSrc(rawSrc);
+  // MovieBox API Stream ও Subtitle স্টেট
+  const [mbStreams, setMbStreams] = useState<any[]>([]);
+  const [mbCaptions, setMbCaptions] = useState<any[]>([]);
+  const [selectedQualityIdx, setSelectedQualityIdx] = useState(0);
+  const [mbLoading, setMbLoading] = useState(false);
+
+  useEffect(() => {
+    if (!rawSrc.startsWith("moviebox://")) {
+      setMbStreams([]);
+      setMbCaptions([]);
+      setMbLoading(false);
+      return;
+    }
+    setMbLoading(true);
+    const urlObj = new URL(rawSrc.replace("moviebox://", "https://dummy/"));
+    const subjectId = urlObj.hostname;
+    const se = Number(urlObj.searchParams.get("se") || 0);
+    const ep = Number(urlObj.searchParams.get("ep") || 0);
+
+    fetchMovieBoxStreamsAndSubs(subjectId, se, ep)
+      .then(({ streams, captions }) => {
+        const playable = streams.filter((s) => s.format !== "DASH");
+        setMbStreams(playable.length > 0 ? playable : streams);
+        setMbCaptions(captions);
+        setSelectedQualityIdx(0);
+      })
+      .catch(() => {
+        setMbStreams([]);
+      })
+      .finally(() => {
+        setMbLoading(false);
+      });
+  }, [rawSrc]);
+
+  const resolvedMbUrl = mbStreams[selectedQualityIdx]?.url || "";
+  const src = rawSrc.startsWith("moviebox://") ? resolvedMbUrl : extractEmbedSrc(rawSrc);
 
   const isYT = /youtube\.com|youtu\.be/.test(src);
   const isVimeo = /vimeo\.com/.test(src);
-  // A "direct" file is one the <video> tag can actually decode itself
-  // (a raw .mp4/.m3u8/etc. link). Anything else pasted into the admin
-  // panel's "Embed link" field is assumed to be a 3rd-party player page
-  // (e.g. streamtape/dood/mixdrop/google-drive-preview/etc.) which must
-  // be loaded inside an <iframe>, not a <video> tag — a <video src="...">
-  // pointed at a non-file page simply fails silently, which is why
-  // episodes with those links were not playing.
-  const isDirectFile = /\.(mp4|m3u8|webm|ogv|mov|mkv)(\?[^#]*)?(#.*)?$/i.test(src);
+  const isDirectFile = rawSrc.startsWith("moviebox://") || /\.(mp4|m3u8|webm|ogv|mov|mkv)(\?[^#]*)?(#.*)?$/i.test(src);
 
   const saveProgress = async (position: number, duration: number) => {
-    if (!userId || !position || isNaN(position)) return;
+    if (!userId || !position || isNaN(position) || movieId.startsWith("mb_")) return;
     try {
       await setDoc(doc(db, `users/${userId}/watch_progress`, movieId), {
         position_seconds: position,
@@ -1031,20 +961,24 @@ function Player({
       v.removeEventListener("ended", onEnded);
       document.removeEventListener("visibilitychange", flushOnHide);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [userId, movieId, startAt]);
+  }, [userId, movieId, startAt, src]);
 
   const embed = isYT
     ? `${src.replace("watch?v=", "embed/").replace("youtu.be/", "youtube.com/embed/")}?autoplay=1${startAt ? `&start=${Math.floor(startAt)}` : ""}`
     : isVimeo
     ? `${src.replace("vimeo.com/", "player.vimeo.com/video/")}?autoplay=1${startAt ? `#t=${Math.floor(startAt)}s` : ""}`
     : (src && !isDirectFile)
-    ? src // generic 3rd-party embed link pasted in the admin panel
+    ? src
     : null;
 
   return (
     <div ref={wrapRef} className="relative w-full aspect-video bg-black overflow-hidden group">
-      {!src ? (
+      {mbLoading ? (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-white/70 text-sm">
+          <span className="h-8 w-8 rounded-full border-2 border-white/20 border-t-red-500 animate-spin" />
+          <span>1080p স্ট্রিম লোড হচ্ছে...</span>
+        </div>
+      ) : !src ? (
         <div className="absolute inset-0 flex items-center justify-center text-white/50 text-sm px-6 text-center">
           Video Not Found
         </div>
@@ -1056,9 +990,6 @@ function Player({
           allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
           allowFullScreen
           referrerPolicy="no-referrer"
-          // Popup Block ON  : sandboxed, ads cannot open anything.
-          // Popup Block OFF : no sandbox at all, because some hosts refuse to
-          //                   play inside a sandboxed iframe.
           {...(sandboxOn
             ? { sandbox: "allow-scripts allow-same-origin allow-forms allow-presentation allow-pointer-lock allow-orientation-lock" }
             : {})}
@@ -1073,12 +1004,41 @@ function Player({
           autoPlay
           playsInline
           className="absolute inset-0 w-full h-full object-contain bg-black"
-        />
+        >
+          {mbCaptions.map((cap, idx) => (
+            <track
+              key={cap.id || idx}
+              kind="subtitles"
+              label={cap.language}
+              srcLang={cap.code || "en"}
+              src={cap.url}
+              default={idx === 0}
+            />
+          ))}
+        </video>
       )}
-      
 
+      {/* MovieBox Quality Switcher (1080p / 720p / 480p) */}
+      {mbStreams.length > 1 && (
+        <div className="absolute top-3 right-3 flex gap-1.5 z-30">
+          {mbStreams.map((st, idx) => (
+            <button
+              key={idx}
+              type="button"
+              onClick={() => setSelectedQualityIdx(idx)}
+              className={cn(
+                "px-2.5 py-1 rounded-md text-[11px] font-bold border transition",
+                selectedQualityIdx === idx
+                  ? "bg-red-600 border-red-500 text-white"
+                  : "bg-black/60 border-white/20 text-white/80 hover:bg-black/80"
+              )}
+            >
+              {st.quality}
+            </button>
+          ))}
+        </div>
+      )}
 
-      {/* Fullscreen + rotate button for embedded (iframe) players. Sits in the player's bottom control row, exactly over the host's own fullscreen icon. */}
       {embed && src && (
         <button
           type="button"
@@ -1090,7 +1050,6 @@ function Player({
         </button>
       )}
 
-      {/* Server Switcher */}
       {servers.length > 1 && !isSeries && (
         <div className="absolute top-4 right-4 flex gap-2 opacity-0 group-hover:opacity-100 transition-opacity z-30">
           {servers.map((s: any, idx: number) => (
@@ -1111,4 +1070,4 @@ function Player({
       )}
     </div>
   );
-}
+                  }

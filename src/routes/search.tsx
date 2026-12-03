@@ -1,18 +1,21 @@
+// File: src/routes/search.tsx
+
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { z } from "zod";
 import { Header } from "@/components/Header";
 import { MovieCard } from "@/components/MovieCard";
 import { fetchSearchMovies } from "@/lib/movies";
+import { searchMovieBox } from "@/lib/movieboxApi";
 
 export const Route = createFileRoute("/search")({
   validateSearch: z.object({ q: z.string().optional().default("") }),
   head: () => ({
     meta: [
-      { title: "Search — DramaLinkTG" },
-      { name: "description", content: "Search the DramaLinkTG catalog to find movies and series by title across every genre." },
-      { property: "og:title", content: "Search — DramaLinkTG" },
-      { property: "og:description", content: "Search the DramaLinkTG catalog to find movies and series by title across every genre." },
+      { title: "Search — AnivoFlix" },
+      { name: "description", content: "Search the AnivoFlix catalog to find movies and series by title across every genre." },
+      { property: "og:title", content: "Search — AnivoFlix" },
+      { property: "og:description", content: "Search the AnivoFlix catalog to find movies and series by title across every genre." },
       { property: "og:url", content: "https://anivoflix.com/search" },
     ],
     links: [{ rel: "canonical", href: "https://anivoflix.com/search" }],
@@ -24,7 +27,14 @@ function SearchPage() {
   const { q } = Route.useSearch();
   const { data: movies = [], isLoading } = useQuery({
     queryKey: ["movies", "search", q],
-    queryFn: () => (q ? fetchSearchMovies(q) : Promise.resolve([])),
+    queryFn: async () => {
+      if (!q) return [];
+      const [localResults, apiResults] = await Promise.all([
+        fetchSearchMovies(q).catch(() => []),
+        searchMovieBox(q).catch(() => []),
+      ]);
+      return [...localResults, ...apiResults];
+    },
     enabled: !!q,
   });
 
